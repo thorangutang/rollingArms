@@ -1,0 +1,7 @@
+int32 motor_id  # Motor ID to reboot
+---
+int32 status    # 0: success, -1: invalid motor ID, -2: reboot failure
+string message  # Status message
+
+
+
