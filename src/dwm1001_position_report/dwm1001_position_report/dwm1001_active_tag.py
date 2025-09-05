@@ -53,6 +53,10 @@ class DWM1001PositionNode(Node):
         try:
             self.tag.start_position_reporting()
             
+            # Track consecutive errors for better diagnostics
+            consecutive_errors = 0
+            last_valid_position = None
+            
             while rclpy.ok():
                 try:
                     position = self.tag.position  # Get the TagPosition object
@@ -62,16 +66,38 @@ class DWM1001PositionNode(Node):
                     msg.z = position.z_m
                     self.publisher_.publish(msg)
                     self.get_logger().info(f"Published Position: x={msg.x}, y={msg.y}, z={msg.z}")
-                    # Optional: Add delay if needed
-                    # time.sleep(0.1)
+                    
+                    # Reset error counter on successful read
+                    consecutive_errors = 0
+                    last_valid_position = msg
+                    
                 except dwm1001.ParsingError as e:
-                    self.get_logger().error(f"Error: {e}")
-                    # Optional: Add recovery delay
-                    # time.sleep(0.5)
+                    consecutive_errors += 1
+                    
+                    # Log with different severity based on error frequency
+                    if consecutive_errors <= 3:
+                        self.get_logger().warn(f"Position parsing error #{consecutive_errors}: {e}")
+                    else:
+                        self.get_logger().error(f"Multiple consecutive parsing errors (#{consecutive_errors}): {e}")
+                    
+                    # Clear serial buffer to prevent data buildup
+                    if hasattr(self, 'serial_handle') and self.serial_handle.is_open:
+                        self.serial_handle.reset_input_buffer()
+                    
+                    # Progressive delay - longer delays for repeated errors
+                    delay = min(0.5 * consecutive_errors, 2.0)
+                    time.sleep(delay)
+                    
                 except Exception as e:
-                    self.get_logger().error(f"Unexpected error: {e}")
-                    # Optional: Add longer recovery delay
-                    # time.sleep(1)
+                    consecutive_errors += 1
+                    self.get_logger().error(f"Unexpected error #{consecutive_errors}: {e}")
+                    
+                    # Clear serial buffer
+                    if hasattr(self, 'serial_handle') and self.serial_handle.is_open:
+                        self.serial_handle.reset_input_buffer()
+                    
+                    # Longer delay for unexpected errors
+                    time.sleep(1.0)
                     
         except KeyboardInterrupt:
             pass
