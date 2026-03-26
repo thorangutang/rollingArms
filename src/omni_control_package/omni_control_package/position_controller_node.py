@@ -2,8 +2,9 @@
 import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import Point, Twist
-from std_msgs.msg import Float32
+from std_msgs.msg import Float32, Empty
 from rcl_interfaces.msg import SetParametersResult
+from std_srvs.srv import Empty as EmptySrv
 import math
 
 class SimplePositionController(Node):
@@ -35,6 +36,28 @@ class SimplePositionController(Node):
             'goal_orientation',
             self.orientation_callback,
             10
+        )
+        
+        # Emergency stop service
+        self.emergency_stop_service = self.create_service(
+            EmptySrv,
+            'emergency_stop',
+            self.emergency_stop_callback
+        )
+        
+        # Emergency stop topic (for immediate response)
+        self.emergency_stop_sub = self.create_subscription(
+            Empty,
+            'emergency_stop',
+            self.emergency_stop_topic_callback,
+            10
+        )
+        
+        # Reset emergency stop service
+        self.reset_emergency_stop_service = self.create_service(
+            EmptySrv,
+            'reset_emergency_stop',
+            self.reset_emergency_stop_callback
         )
         
         # Add all parameters
@@ -84,6 +107,7 @@ class SimplePositionController(Node):
         self.current_rotations = 0
         self.target_rotations = 0
         self.last_yaw = None
+        self.emergency_stop_active = False
         
         # Create a timer for control loop
         self.create_timer(0.1, self.control_loop)  # 10Hz control loop
@@ -96,8 +120,20 @@ class SimplePositionController(Node):
         
     def yaw_callback(self, msg: Float32):
         raw_yaw = msg.data
-        adjusted_yaw = (raw_yaw - self.imu_offset) % 360
-        self.current_yaw = adjusted_yaw
+        adjusted_yaw = raw_yaw - self.imu_offset
+        
+        # Track total rotation by detecting wrap-around
+        if hasattr(self, '_last_raw_yaw'):
+            delta = raw_yaw - self._last_raw_yaw
+            # Detect wrap-around
+            if delta > 180:  # Wrapped from 359 to 0
+                self.current_rotations -= 1
+            elif delta < -180:  # Wrapped from 0 to 359
+                self.current_rotations += 1
+        
+        self._last_raw_yaw = raw_yaw
+        # Calculate total yaw including full rotations
+        self.current_yaw = adjusted_yaw + (self.current_rotations * 360)
         
         # Log first few readings to help verify offset
         if not hasattr(self, '_initial_readings'):
@@ -150,6 +186,11 @@ class SimplePositionController(Node):
         
     def control_loop(self):
         if not self.current_position or self.initial_yaw is None:
+            return
+        
+        # Emergency stop check - if active, send zero velocity and return
+        if self.emergency_stop_active:
+            self.stop_robot()
             return
             
         # Initialize velocities
@@ -233,7 +274,10 @@ class SimplePositionController(Node):
         
         # Orientation control (now independent of position control)
         if self.goal_orientation is not None:
-            yaw_error = ((self.goal_orientation - self.current_yaw + 180) % 360) - 180
+            # Calculate total angle needed including full rotations
+            total_angle = self.goal_orientation
+            # Calculate error based on total angle, not modulo
+            yaw_error = total_angle - self.current_yaw
         else:
             yaw_error = ((self.initial_yaw - self.current_yaw + 180) % 360) - 180
             
@@ -260,9 +304,39 @@ class SimplePositionController(Node):
                 f'  Robot cmd: vx={vx:.2f}, vy={vy:.2f}, vrot={vrot:.2f}'
             )
 
+    def emergency_stop_callback(self, request, response):
+        """Emergency stop callback for service"""
+        self.emergency_stop_active = True
+        self.goal_position = None  # Clear current goal
+        self.goal_orientation = None  # Clear orientation goal
+        self.goal_reached = True  # Mark goal as reached
+        self.stop_robot()
+        
+        self.get_logger().warn("EMERGENCY STOP ACTIVATED - All movement stopped!")
+        
+        return EmptySrv.Response()
+    
+    def emergency_stop_topic_callback(self, msg):
+        """Emergency stop callback for topic"""
+        self.emergency_stop_active = True
+        self.goal_position = None  # Clear current goal
+        self.goal_orientation = None  # Clear orientation goal
+        self.goal_reached = True  # Mark goal as reached
+        self.stop_robot()
+        
+        self.get_logger().warn("EMERGENCY STOP ACTIVATED via topic - All movement stopped!")
+    
+    def reset_emergency_stop_callback(self, request, response):
+        """Reset emergency stop to allow normal operation"""
+        self.emergency_stop_active = False
+        self.get_logger().info("Emergency stop reset - normal operation resumed")
+        return EmptySrv.Response()
+    
     def stop_robot(self):
+        """Stop robot by sending zero velocity command"""
         cmd = Twist()
         self.cmd_vel_pub.publish(cmd)
+        self.get_logger().info("Robot stopped - zero velocity command sent")
 
     def parameter_callback(self, params):
         result = SetParametersResult()
