@@ -18,9 +18,6 @@ def generate_launch_description():
             namespace='',
             executable='dynamixel_control_dynamic',
             name='dynamixel',
-            parameters=[{
-                'dynamixel_serial': str('57DF2C5450304A46462E3120FF0B2A13'),  # Explicitly cast to string
-            }],
             arguments=['--ros-args', '--log-level', 'error']  # Only show errors
         ),
         Node(

@@ -1,54 +1,69 @@
 """
 SimpleFOC ROS2 Node Topics:
 
-For each motor (motor1, motor2, motor3):
+This node interfaces with a single Raspberry Pi Pico controlling up to 4 motors.
+Commands are sent in the format: [motor_id][command][value]
 
-Target Position:
+For each motor (motor1, motor2, motor3, motor4):
+
+Target Position/Velocity:
     /simpleFOC/motor*/target (Float32)
-        - Sets the target position for the motor
+        - Sets the target position (in angle/position modes) or velocity (in velocity modes)
+        - Command: [motor_id]T[value]
 
 Motion Control:
     /simpleFOC/motor*/mode (Int32)
         - Sets the control mode
+        - Command: [motor_id]MC[mode]
         - Values:
-            0: Open Loop
-            1: Torque
-            2: Velocity
-            3: Angle
-            4: Velocity Open Loop
-            5: Position Open Loop
-    /simpleFOC/motor*/enableMotionPlanner (Bool)
-        - Enables (1) or disables (0) the motion planner
-    /simpleFOC/motor*/init_velocity (Float32)
-        - Sets the initial velocity
+            0: Torque Control
+            1: Velocity Control
+            2: Angle Control
+            3: Velocity Open Loop
+            4: Angle Open Loop
+            5: Position Control with Motion Planner
 
-Motion Planning Parameters:
+Motion Planning Parameters (for MC5 mode):
     /simpleFOC/motor*/acceleration (Float32)
-        - Sets the acceleration
+        - Sets the acceleration (rad/s²)
+        - Command: [motor_id]A[value]
     /simpleFOC/motor*/deceleration (Float32)
-        - Sets the deceleration
+        - Sets the deceleration (rad/s²)
+        - Command: [motor_id]D[value]
     /simpleFOC/motor*/easeInOut (Float32)
         - Sets both acceleration and deceleration to the same value
+        - Commands: [motor_id]A[value] and [motor_id]D[value]
 
 Limits:
     /simpleFOC/motor*/velocity_limit (Float32)
-        - Sets the velocity limit
+        - Sets the velocity limit (rad/s)
+        - Command: [motor_id]V[value]
     /simpleFOC/motor*/voltage_limit (Float32)
         - Sets the voltage limit
+        - Command: [motor_id]S[value]
 
 Feedback:
     /simpleFOC/report/motor*/velocity (Float32)
         - Reports the current velocity of the motor
     /simpleFOC/report/motor*/position (Float32)
         - Reports the current position of the motor
+    /simpleFOC/report/motor*/target (Float32)
+        - Reports the current target of the motor
+    /simpleFOC/report/motor*/voltage (Float32)
+        - Reports the current voltage of the motor
 
 Control Commands:
     /simpleFOC/motor*/reset (Service: std_srvs/Trigger)
         - Service to reset the motor
-        - Returns success=true if reset command was sent successfully
-        - The 'R' command is sent to the motor
+        - Command: [motor_id]R
+    /simpleFOC/motor*/enable (Bool)
+        - Enable/disable the motor
+        - Command: [motor_id]E[0/1]
+    /simpleFOC/recalibrate (Service: std_srvs/Trigger)
+        - Recalibrates all motors
+        - Command: K
 
-Note: Replace * with 1, 2, or 3 for the respective motor
+Note: Replace * with 1, 2, 3, or 4 for the respective motor
 """
 
 import serial
@@ -63,10 +78,9 @@ from std_srvs.srv import Trigger
 # Flag to control the reading thread
 stop_thread = False
 
-# Default configurations - can be overridden by launch file parameters
-DEFAULT_MOTOR1_SERIAL = '108061E6399E7D17'  # USB Serial device
-DEFAULT_MOTOR2_SERIAL = '51D060E635798013'  # USB Serial device
-DEFAULT_MOTOR3_SERIAL = '/dev/ttyAMA0'      # Hardware UART0
+# Default configuration - single serial connection to Pico controlling all motors
+# Using serial number is more robust than port path (which can change)
+DEFAULT_PICO_SERIAL = 'E66180101767AD39'  # Pico serial number (auto-finds /dev/ttyACM*)
 
 def find_serial_device(port_path):
     """Find the port name for a device with the given serial number or return direct path."""
@@ -79,69 +93,104 @@ def find_serial_device(port_path):
             return port.device
     return None
 
-def read_from_serial(ser, port_name, logger, velocity_pub=None, position_pub=None):
+def read_from_serial(ser, port_name, logger, publishers_dict):
+    """
+    Read from serial port and parse monitoring data.
+    New format: M[motor_id]\t[target]\t[velocity]\t[angle]\t[voltage]
+    
+    publishers_dict should contain:
+    {
+        '1': {'velocity': pub1, 'position': pub2, 'target': pub3, 'voltage': pub4},
+        '2': {...},
+        '3': {...},
+        '4': {...}
+    }
+    """
     global stop_thread
     while not stop_thread:
         ready, _, _ = select.select([ser], [], [], 0.1)
         if ready:
             try:
-                incoming_data = ser.readline().decode('utf-8').strip()
-                logger.info(f"Raw data from {port_name}: {incoming_data}")
+                # Read with timeout to handle partial data
+                incoming_data = ser.readline().decode('utf-8', errors='ignore').strip()
                 
-                # New parsing logic for different data formats
-                try:
-                    if incoming_data.startswith('T'):
-                        # Format: T<value>
-                        value = float(incoming_data[1:])
-                        logger.info(f"Parsed target value: {value}")
+                # Skip empty lines
+                if not incoming_data:
+                    continue
+                
+                # Parse monitoring data format: M[motor_id]\t[target]\t[velocity]\t[angle]\t[voltage]
+                if incoming_data.startswith('M') and '\t' in incoming_data:
+                    try:
+                        # Extract motor ID (should be right after 'M')
+                        motor_id = incoming_data[1]
                         
-                        if velocity_pub:
-                            msg = Float32()
-                            msg.data = value
-                            velocity_pub.publish(msg)
-                            logger.info(f"Published velocity: {value}")
-                    else:
-                        # Try original parsing for monitoring data
-                        parts = [x for x in incoming_data.replace('\t', ' ').split(' ') if x]
-                        logger.debug(f"Split data into: {parts}")
+                        # Only process if it's a valid motor ID
+                        if motor_id not in ['1', '2', '3', '4']:
+                            continue
                         
-                        if len(parts) >= 4:  # Original format with 4 values
+                        # Split by tab to get values
+                        parts = incoming_data.split('\t')
+                        
+                        if len(parts) >= 5:
+                            target = float(parts[1])
                             velocity = float(parts[2])
                             position = float(parts[3])
+                            voltage = float(parts[4])
                             
-                            if velocity_pub:
-                                msg = Float32()
-                                msg.data = velocity
-                                velocity_pub.publish(msg)
-                                logger.info(f"Published velocity: {velocity}")
+                            # Publish to appropriate topics based on motor ID
+                            if motor_id in publishers_dict:
+                                pubs = publishers_dict[motor_id]
                                 
-                            if position_pub:
-                                msg = Float32()
-                                msg.data = position
-                                position_pub.publish(msg)
-                                logger.info(f"Published position: {position}")
+                                if 'target' in pubs and pubs['target']:
+                                    msg = Float32()
+                                    msg.data = target
+                                    pubs['target'].publish(msg)
+                                
+                                if 'velocity' in pubs and pubs['velocity']:
+                                    msg = Float32()
+                                    msg.data = velocity
+                                    pubs['velocity'].publish(msg)
+                                
+                                if 'position' in pubs and pubs['position']:
+                                    msg = Float32()
+                                    msg.data = position
+                                    pubs['position'].publish(msg)
+                                
+                                if 'voltage' in pubs and pubs['voltage']:
+                                    msg = Float32()
+                                    msg.data = voltage
+                                    pubs['voltage'].publish(msg)
+                                
+                                logger.debug(f"Motor {motor_id}: pos={position:.3f}, vel={velocity:.3f}, target={target:.3f}, V={voltage:.3f}")
                         else:
-                            logger.debug(f"Received data in unexpected format: {incoming_data}")
-                            
-                except ValueError as e:
-                    logger.warning(f"Could not parse data '{incoming_data}': {e}")
+                            logger.debug(f"Incomplete monitoring data: {incoming_data}")
+                    except (ValueError, IndexError) as e:
+                        logger.debug(f"Could not parse monitoring data '{incoming_data}': {e}")
+                elif incoming_data.startswith('Motor') and 'MP VelTarget' in incoming_data:
+                    # This is debug output from the Pico - log at debug level only
+                    logger.debug(f"Pico debug: {incoming_data}")
+                elif len(incoming_data) > 3:
+                    # Log other messages from the Pico (initialization messages, etc.)
+                    # Only log if it's a substantial message (not fragments)
+                    logger.info(f"Pico: {incoming_data}")
                     
+            except UnicodeDecodeError:
+                # Handle corrupted serial data gracefully
+                logger.debug(f"Received corrupted serial data, skipping")
             except Exception as e:
-                logger.error(f"Error reading from {port_name}: {e}")
+                # Only log real errors, not "no data" errors from rapid polling
+                if "returned no data" not in str(e):
+                    logger.error(f"Error reading from {port_name}: {e}")
 
 class SimpleFOCNode(Node):
     def __init__(self):
         super().__init__('simple_foc_node')
 
-        # Declare parameters with default values
-        self.declare_parameter('motor1_serial', DEFAULT_MOTOR1_SERIAL)
-        self.declare_parameter('motor2_serial', DEFAULT_MOTOR2_SERIAL)
-        self.declare_parameter('motor3_serial', DEFAULT_MOTOR3_SERIAL)
-
-        # Get serial numbers from parameters
-        motor1_serial = self.get_parameter('motor1_serial').value
-        motor2_serial = self.get_parameter('motor2_serial').value
-        motor3_serial = self.get_parameter('motor3_serial').value
+        # Declare parameter for single Pico serial connection
+        self.declare_parameter('pico_serial', DEFAULT_PICO_SERIAL)
+        
+        # Get serial port from parameter
+        pico_serial = self.get_parameter('pico_serial').value
 
         # List all available ports for debugging
         ports = serial.tools.list_ports.comports()
@@ -149,639 +198,227 @@ class SimpleFOCNode(Node):
             self.get_logger().info(f"Found device: {port.device}, "
                                 f"Serial: {port.serial_number}, "
                                 f"Manufacturer: {port.manufacturer}")
-
-        # Setup subscriptions
-        self.motor1_subscription = self.create_subscription(
-            Float32,
-            '/simpleFOC/motor1/target',
-            self.motor1_callback,
-            10)
-
-        self.motor2_subscription = self.create_subscription(
-            Float32,
-            '/simpleFOC/motor2/target',
-            self.motor2_callback,
-            10)
-
-        self.motor3_subscription = self.create_subscription(
-            Float32,
-            '/simpleFOC/motor3/target',
-            self.motor3_callback,
-            10)
-
-        # Setup velocity limit subscriptions
-        self.motor1_vel_limit_sub = self.create_subscription(
-            Float32,
-            '/simpleFOC/motor1/velocity_limit',
-            self.motor1_velocity_limit_callback,
-            10)
-
-        self.motor2_vel_limit_sub = self.create_subscription(
-            Float32,
-            '/simpleFOC/motor2/velocity_limit',
-            self.motor2_velocity_limit_callback,
-            10)
-
-        self.motor3_vel_limit_sub = self.create_subscription(
-            Float32,
-            '/simpleFOC/motor3/velocity_limit',
-            self.motor3_velocity_limit_callback,
-            10)
-
-        # Setup voltage limit subscriptions
-        self.motor1_voltage_limit_sub = self.create_subscription(
-            Float32,
-            '/simpleFOC/motor1/voltage_limit',
-            self.motor1_voltage_limit_callback,
-            10)
-
-        self.motor2_voltage_limit_sub = self.create_subscription(
-            Float32,
-            '/simpleFOC/motor2/voltage_limit',
-            self.motor2_voltage_limit_callback,
-            10)
-
-        self.motor3_voltage_limit_sub = self.create_subscription(
-            Float32,
-            '/simpleFOC/motor3/voltage_limit',
-            self.motor3_voltage_limit_callback,
-            10)
-
-        # Setup acceleration/deceleration subscriptions
-        self.motor1_acceleration_sub = self.create_subscription(
-            Float32,
-            '/simpleFOC/motor1/acceleration',
-            self.motor1_acceleration_callback,
-            10)
-
-        self.motor2_acceleration_sub = self.create_subscription(
-            Float32,
-            '/simpleFOC/motor2/acceleration',
-            self.motor2_acceleration_callback,
-            10)
-
-        self.motor3_acceleration_sub = self.create_subscription(
-            Float32,
-            '/simpleFOC/motor3/acceleration',
-            self.motor3_acceleration_callback,
-            10)
-
-        self.motor1_deceleration_sub = self.create_subscription(
-            Float32,
-            '/simpleFOC/motor1/deceleration',
-            self.motor1_deceleration_callback,
-            10)
-
-        self.motor2_deceleration_sub = self.create_subscription(
-            Float32,
-            '/simpleFOC/motor2/deceleration',
-            self.motor2_deceleration_callback,
-            10)
-
-        self.motor3_deceleration_sub = self.create_subscription(
-            Float32,
-            '/simpleFOC/motor3/deceleration',
-            self.motor3_deceleration_callback,
-            10)
-
-        # Setup init velocity subscriptions
-        self.motor1_init_velocity_sub = self.create_subscription(
-            Float32,
-            '/simpleFOC/motor1/init_velocity',
-            self.motor1_init_velocity_callback,
-            10)
-
-        self.motor2_init_velocity_sub = self.create_subscription(
-            Float32,
-            '/simpleFOC/motor2/init_velocity',
-            self.motor2_init_velocity_callback,
-            10)
-
-        self.motor3_init_velocity_sub = self.create_subscription(
-            Float32,
-            '/simpleFOC/motor3/init_velocity',
-            self.motor3_init_velocity_callback,
-            10)
-
-        # Setup mode subscriptions
-        self.motor1_mode_sub = self.create_subscription(
-            Int32,
-            '/simpleFOC/motor1/mode',
-            self.motor1_mode_callback,
-            10)
-
-        self.motor2_mode_sub = self.create_subscription(
-            Int32,
-            '/simpleFOC/motor2/mode',
-            self.motor2_mode_callback,
-            10)
-
-        self.motor3_mode_sub = self.create_subscription(
-            Int32,
-            '/simpleFOC/motor3/mode',
-            self.motor3_mode_callback,
-            10)
-
-        # Setup motion planner subscriptions
-        self.motor1_motion_planner_sub = self.create_subscription(
-            Bool,
-            '/simpleFOC/motor1/enableMotionPlanner',
-            self.motor1_motion_planner_callback,
-            10)
-
-        self.motor2_motion_planner_sub = self.create_subscription(
-            Bool,
-            '/simpleFOC/motor2/enableMotionPlanner',
-            self.motor2_motion_planner_callback,
-            10)
-
-        self.motor3_motion_planner_sub = self.create_subscription(
-            Bool,
-            '/simpleFOC/motor3/enableMotionPlanner',
-            self.motor3_motion_planner_callback,
-            10)
-
-        # Setup ease in/out subscriptions
-        self.motor1_ease_inout_sub = self.create_subscription(
-            Float32,
-            '/simpleFOC/motor1/easeInOut',
-            self.motor1_ease_inout_callback,
-            10)
-
-        self.motor2_ease_inout_sub = self.create_subscription(
-            Float32,
-            '/simpleFOC/motor2/easeInOut',
-            self.motor2_ease_inout_callback,
-            10)
-
-        self.motor3_ease_inout_sub = self.create_subscription(
-            Float32,
-            '/simpleFOC/motor3/easeInOut',
-            self.motor3_ease_inout_callback,
-            10)
-
-        # Replace the reset subscriptions with services
-        self.motor1_reset_srv = self.create_service(
-            Trigger,
-            '/simpleFOC/motor1/reset',
-            self.motor1_reset_callback)
-
-        self.motor2_reset_srv = self.create_service(
-            Trigger,
-            '/simpleFOC/motor2/reset',
-            self.motor2_reset_callback)
-
-        self.motor3_reset_srv = self.create_service(
-            Trigger,
-            '/simpleFOC/motor3/reset',
-            self.motor3_reset_callback)
-
-        # Create publishers for current velocity and position
-        self.motor1_velocity_pub = self.create_publisher(
-            Float32,
-            '/simpleFOC/report/motor1/velocity',
-            10)
-        self.motor1_position_pub = self.create_publisher(
-            Float32,
-            '/simpleFOC/report/motor1/position',
-            10)
-
-        self.motor2_velocity_pub = self.create_publisher(
-            Float32,
-            '/simpleFOC/report/motor2/velocity',
-            10)
-        self.motor2_position_pub = self.create_publisher(
-            Float32,
-            '/simpleFOC/report/motor2/position',
-            10)
-
-        self.motor3_velocity_pub = self.create_publisher(
-            Float32,
-            '/simpleFOC/report/motor3/velocity',
-            10)
-        self.motor3_position_pub = self.create_publisher(
-            Float32,
-            '/simpleFOC/report/motor3/position',
-            10)
-
-        # Setup monitoring control subscriptions
-        self.motor1_monitoring_sub = self.create_subscription(
-            Bool,
-            '/simpleFOC/motor1/monitoring',
-            self.motor1_monitoring_callback,
-            10)
-
-        self.motor2_monitoring_sub = self.create_subscription(
-            Bool,
-            '/simpleFOC/motor2/monitoring',
-            self.motor2_monitoring_callback,
-            10)
-
-        self.motor3_monitoring_sub = self.create_subscription(
-            Bool,
-            '/simpleFOC/motor3/monitoring',
-            self.motor3_monitoring_callback,
-            10)
-
-        # Connect to motor1
-        motor1_port = find_serial_device(motor1_serial)
-        if motor1_port:
-            try:
-                self.ser_motor1 = serial.Serial(motor1_port, 115200, timeout=1)
-                self.get_logger().info(f"Connected to {motor1_port} for motor1")
-                self.read_thread_motor1 = threading.Thread(
-                    target=read_from_serial, 
-                    args=(self.ser_motor1, 'motor1', self.get_logger(),
-                          self.motor1_velocity_pub, self.motor1_position_pub))
-                self.read_thread_motor1.start()
-            except Exception as e:
-                self.get_logger().error(f"Failed to connect to motor1: {e}")
-                self.ser_motor1 = None
-        else:
-            self.get_logger().error(f"Could not find device with serial {motor1_serial}")
-            self.ser_motor1 = None
-
-        # Connect to motor2
-        motor2_port = find_serial_device(motor2_serial)
-        if motor2_port:
-            try:
-                self.ser_motor2 = serial.Serial(motor2_port, 115200, timeout=1)
-                self.get_logger().info(f"Connected to {motor2_port} for motor2")
-                self.read_thread_motor2 = threading.Thread(
-                    target=read_from_serial, 
-                    args=(self.ser_motor2, 'motor2', self.get_logger(),
-                          self.motor2_velocity_pub, self.motor2_position_pub))
-                self.read_thread_motor2.start()
-            except Exception as e:
-                self.get_logger().error(f"Failed to connect to motor2: {e}")
-                self.ser_motor2 = None
-        else:
-            if motor2_serial:  # Only log error if a serial number was provided
-                self.get_logger().error(f"Could not find device with serial {motor2_serial}")
-            self.ser_motor2 = None
-
-        # Connect to motor3
-        motor3_port = find_serial_device(motor3_serial)
-        if motor3_port:
-            try:
-                self.ser_motor3 = serial.Serial(motor3_port, 115200, timeout=1)
-                self.get_logger().info(f"Connected to {motor3_port} for motor3")
-                self.read_thread_motor3 = threading.Thread(
-                    target=read_from_serial, 
-                    args=(self.ser_motor3, 'motor3', self.get_logger(),
-                          self.motor3_velocity_pub, self.motor3_position_pub))
-                self.read_thread_motor3.start()
-            except Exception as e:
-                self.get_logger().error(f"Failed to connect to motor3: {e}")
-                self.ser_motor3 = None
-        else:
-            if motor3_serial:  # Only log error if a serial number was provided
-                self.get_logger().error(f"Could not find device with serial {motor3_serial}")
-            self.ser_motor3 = None
-
-    def motor1_callback(self, msg):
-        # Log every received message
-        self.get_logger().info(f"Motor1 callback received: {msg.data}")
         
-        if self.ser_motor1 is not None:
-            # Log the message type and value
-            self.get_logger().info(f"Motor1 message type: {type(msg.data)}, value: {msg.data}")
+        # Single serial connection for all motors
+        self.ser_pico = None
+
+        # Create subscriptions and publishers for all 4 motors using loops
+        # Use underscore prefix to avoid conflicts with ROS2 Node properties
+        self._motor_subscriptions = {}
+        self._motor_services = {}
+        self._motor_publishers = {}
+        
+        for motor_id in ['1', '2', '3', '4']:
+            # Target subscriptions
+            self._motor_subscriptions[f'motor{motor_id}_target'] = self.create_subscription(
+                Float32, f'/simpleFOC/motor{motor_id}/target',
+                lambda msg, mid=motor_id: self.target_callback(msg, mid), 10)
             
-            # Correct command format: just 'T' followed by the value
-            command = f'T{msg.data}'
+            # Velocity limit subscriptions
+            self._motor_subscriptions[f'motor{motor_id}_vel_limit'] = self.create_subscription(
+                Float32, f'/simpleFOC/motor{motor_id}/velocity_limit',
+                lambda msg, mid=motor_id: self.velocity_limit_callback(msg, mid), 10)
             
-            # Log the command before sending
-            self.get_logger().info(f"Motor1: Preparing to send command: '{command}'")
+            # Voltage limit subscriptions
+            self._motor_subscriptions[f'motor{motor_id}_voltage_limit'] = self.create_subscription(
+                Float32, f'/simpleFOC/motor{motor_id}/voltage_limit',
+                lambda msg, mid=motor_id: self.voltage_limit_callback(msg, mid), 10)
             
+            # Acceleration subscriptions
+            self._motor_subscriptions[f'motor{motor_id}_acceleration'] = self.create_subscription(
+                Float32, f'/simpleFOC/motor{motor_id}/acceleration',
+                lambda msg, mid=motor_id: self.acceleration_callback(msg, mid), 10)
+            
+            # Deceleration subscriptions
+            self._motor_subscriptions[f'motor{motor_id}_deceleration'] = self.create_subscription(
+                Float32, f'/simpleFOC/motor{motor_id}/deceleration',
+                lambda msg, mid=motor_id: self.deceleration_callback(msg, mid), 10)
+            
+            # Mode subscriptions
+            self._motor_subscriptions[f'motor{motor_id}_mode'] = self.create_subscription(
+                Int32, f'/simpleFOC/motor{motor_id}/mode',
+                lambda msg, mid=motor_id: self.mode_callback(msg, mid), 10)
+            
+            # Ease in/out subscriptions
+            self._motor_subscriptions[f'motor{motor_id}_ease_inout'] = self.create_subscription(
+                Float32, f'/simpleFOC/motor{motor_id}/easeInOut',
+                lambda msg, mid=motor_id: self.ease_inout_callback(msg, mid), 10)
+            
+            # Enable subscriptions
+            self._motor_subscriptions[f'motor{motor_id}_enable'] = self.create_subscription(
+                Bool, f'/simpleFOC/motor{motor_id}/enable',
+                lambda msg, mid=motor_id: self.enable_callback(msg, mid), 10)
+            
+            # Reset services
+            self._motor_services[f'motor{motor_id}_reset'] = self.create_service(
+                Trigger, f'/simpleFOC/motor{motor_id}/reset',
+                lambda req, res, mid=motor_id: self.reset_callback(req, res, mid))
+            
+            # Create publishers for feedback
+            self._motor_publishers[f'motor{motor_id}_velocity'] = self.create_publisher(
+                Float32, f'/simpleFOC/report/motor{motor_id}/velocity', 10)
+            self._motor_publishers[f'motor{motor_id}_position'] = self.create_publisher(
+                Float32, f'/simpleFOC/report/motor{motor_id}/position', 10)
+            self._motor_publishers[f'motor{motor_id}_target'] = self.create_publisher(
+                Float32, f'/simpleFOC/report/motor{motor_id}/target', 10)
+            self._motor_publishers[f'motor{motor_id}_voltage'] = self.create_publisher(
+                Float32, f'/simpleFOC/report/motor{motor_id}/voltage', 10)
+        
+        # Global recalibration service
+        self.recalibrate_service = self.create_service(
+            Trigger, '/simpleFOC/recalibrate', self.recalibrate_callback)
+        
+        # Setup publishers dictionary for read_from_serial function
+        publishers_dict = {
+            '1': {
+                'velocity': self._motor_publishers['motor1_velocity'],
+                'position': self._motor_publishers['motor1_position'],
+                'target': self._motor_publishers['motor1_target'],
+                'voltage': self._motor_publishers['motor1_voltage']
+            },
+            '2': {
+                'velocity': self._motor_publishers['motor2_velocity'],
+                'position': self._motor_publishers['motor2_position'],
+                'target': self._motor_publishers['motor2_target'],
+                'voltage': self._motor_publishers['motor2_voltage']
+            },
+            '3': {
+                'velocity': self._motor_publishers['motor3_velocity'],
+                'position': self._motor_publishers['motor3_position'],
+                'target': self._motor_publishers['motor3_target'],
+                'voltage': self._motor_publishers['motor3_voltage']
+            },
+            '4': {
+                'velocity': self._motor_publishers['motor4_velocity'],
+                'position': self._motor_publishers['motor4_position'],
+                'target': self._motor_publishers['motor4_target'],
+                'voltage': self._motor_publishers['motor4_voltage']
+            }
+        }
+        
+        # Connect to Pico
+        pico_port = find_serial_device(pico_serial)
+        if pico_port:
             try:
-                # Add newline and encode
+                self.ser_pico = serial.Serial(pico_port, 115200, timeout=1)
+                self.get_logger().info(f"Connected to {pico_port} for all motors")
+                self.read_thread = threading.Thread(
+                    target=read_from_serial, 
+                    args=(self.ser_pico, 'pico', self.get_logger(), publishers_dict))
+                self.read_thread.start()
+            except Exception as e:
+                self.get_logger().error(f"Failed to connect to Pico: {e}")
+                self.ser_pico = None
+        else:
+            self.get_logger().error(f"Could not find device at {pico_serial}")
+            self.ser_pico = None
+
+    def send_command(self, command):
+        """Send a command to the Pico"""
+        if self.ser_pico is not None:
+            try:
                 full_command = command + '\n'
-                bytes_to_send = full_command.encode('utf-8')
-                self.get_logger().info(f"Motor1: Sending bytes: {bytes_to_send}")
-                
-                # Actually send the command
-                bytes_written = self.ser_motor1.write(bytes_to_send)
-                self.get_logger().info(f"Motor1: Wrote {bytes_written} bytes")
-                
-                # Flush the serial buffer
-                self.ser_motor1.flush()
-                
+                self.ser_pico.write(full_command.encode('utf-8'))
+                self.ser_pico.flush()
+                self.get_logger().debug(f"Sent command: '{command}'")
             except Exception as e:
-                self.get_logger().error(f"Motor1: Error sending command: {e}")
+                self.get_logger().error(f"Error sending command '{command}': {e}")
         else:
-            self.get_logger().warning("Cannot send command: Motor1 is not connected")
-
-    def motor2_callback(self, msg):
-        if self.ser_motor2 is not None:
-            command = f'T{msg.data}'
-            self.get_logger().info(f"Motor2: Sending command: '{command}'")
-            self.ser_motor2.write((command + '\n').encode('utf-8'))
-            self.ser_motor2.flush()
-        else:
-            self.get_logger().warning("Cannot send command: Motor2 is not connected")
-
-    def motor3_callback(self, msg):
-        if self.ser_motor3 is not None:
-            command = f'T{msg.data}'
-            self.get_logger().info(f"Motor3: Sending command: '{command}'")
-            self.ser_motor3.write((command + '\n').encode('utf-8'))
-            self.ser_motor3.flush()
-        else:
-            self.get_logger().warning("Cannot send command: Motor3 is not connected")
-
-    def motor1_velocity_limit_callback(self, msg):
-        if self.ser_motor1 is not None:
-            command = f'MLV{msg.data}'
-            self.ser_motor1.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent velocity limit to motor1: {command}")
-        else:
-            self.get_logger().warning("Cannot send velocity limit: Motor1 is not connected")
-
-    def motor2_velocity_limit_callback(self, msg):
-        if self.ser_motor2 is not None:
-            command = f'MLV{msg.data}'
-            self.ser_motor2.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent velocity limit to motor2: {command}")
-        else:
-            self.get_logger().warning("Cannot send velocity limit: Motor2 is not connected")
-
-    def motor3_velocity_limit_callback(self, msg):
-        if self.ser_motor3 is not None:
-            command = f'MLV{msg.data}'
-            self.ser_motor3.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent velocity limit to motor3: {command}")
-        else:
-            self.get_logger().warning("Cannot send velocity limit: Motor3 is not connected")
-
-    def motor1_voltage_limit_callback(self, msg):
-        if self.ser_motor1 is not None:
-            command = f'MVL{msg.data}'
-            self.ser_motor1.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent voltage limit to motor1: {command}")
-        else:
-            self.get_logger().warning("Cannot send voltage limit: Motor1 is not connected")
-
-    def motor2_voltage_limit_callback(self, msg):
-        if self.ser_motor2 is not None:
-            command = f'MVL{msg.data}'
-            self.ser_motor2.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent voltage limit to motor2: {command}")
-        else:
-            self.get_logger().warning("Cannot send voltage limit: Motor2 is not connected")
-
-    def motor3_voltage_limit_callback(self, msg):
-        if self.ser_motor3 is not None:
-            command = f'MVL{msg.data}'
-            self.ser_motor3.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent voltage limit to motor3: {command}")
-        else:
-            self.get_logger().warning("Cannot send voltage limit: Motor3 is not connected")
-
-    def motor1_acceleration_callback(self, msg):
-        if self.ser_motor1 is not None:
-            command = f'A{msg.data}'
-            self.ser_motor1.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent acceleration to motor1: {command}")
-        else:
-            self.get_logger().warning("Cannot send acceleration: Motor1 is not connected")
-
-    def motor2_acceleration_callback(self, msg):
-        if self.ser_motor2 is not None:
-            command = f'A{msg.data}'
-            self.ser_motor2.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent acceleration to motor2: {command}")
-        else:
-            self.get_logger().warning("Cannot send acceleration: Motor2 is not connected")
-
-    def motor3_acceleration_callback(self, msg):
-        if self.ser_motor3 is not None:
-            command = f'A{msg.data}'
-            self.ser_motor3.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent acceleration to motor3: {command}")
-        else:
-            self.get_logger().warning("Cannot send acceleration: Motor3 is not connected")
-
-    def motor1_deceleration_callback(self, msg):
-        if self.ser_motor1 is not None:
-            command = f'D{msg.data}'
-            self.ser_motor1.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent deceleration to motor1: {command}")
-        else:
-            self.get_logger().warning("Cannot send deceleration: Motor1 is not connected")
-
-    def motor2_deceleration_callback(self, msg):
-        if self.ser_motor2 is not None:
-            command = f'D{msg.data}'
-            self.ser_motor2.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent deceleration to motor2: {command}")
-        else:
-            self.get_logger().warning("Cannot send deceleration: Motor2 is not connected")
-
-    def motor3_deceleration_callback(self, msg):
-        if self.ser_motor3 is not None:
-            command = f'D{msg.data}'
-            self.ser_motor3.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent deceleration to motor3: {command}")
-        else:
-            self.get_logger().warning("Cannot send deceleration: Motor3 is not connected")
-
-    def motor1_init_velocity_callback(self, msg):
-        if self.ser_motor1 is not None:
-            command = f'N{msg.data}'
-            self.ser_motor1.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent init velocity to motor1: {command}")
-        else:
-            self.get_logger().warning("Cannot send init velocity: Motor1 is not connected")
-
-    def motor2_init_velocity_callback(self, msg):
-        if self.ser_motor2 is not None:
-            command = f'N{msg.data}'
-            self.ser_motor2.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent init velocity to motor2: {command}")
-        else:
-            self.get_logger().warning("Cannot send init velocity: Motor2 is not connected")
-
-    def motor3_init_velocity_callback(self, msg):
-        if self.ser_motor3 is not None:
-            command = f'N{msg.data}'
-            self.ser_motor3.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent init velocity to motor3: {command}")
-        else:
-            self.get_logger().warning("Cannot send init velocity: Motor3 is not connected")
-
-    def motor1_mode_callback(self, msg):
-        if self.ser_motor1 is not None:
-            command = f'MC{msg.data}'
-            self.ser_motor1.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent mode to motor1: {command}")
-        else:
-            self.get_logger().warning("Cannot send mode: Motor1 is not connected")
-
-    def motor2_mode_callback(self, msg):
-        if self.ser_motor2 is not None:
-            command = f'MC{msg.data}'
-            self.ser_motor2.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent mode to motor2: {command}")
-        else:
-            self.get_logger().warning("Cannot send mode: Motor2 is not connected")
-
-    def motor3_mode_callback(self, msg):
-        if self.ser_motor3 is not None:
-            command = f'MC{msg.data}'
-            self.ser_motor3.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent mode to motor3: {command}")
-        else:
-            self.get_logger().warning("Cannot send mode: Motor3 is not connected")
-
-    def motor1_motion_planner_callback(self, msg):
-        if self.ser_motor1 is not None:
-            value = 1 if msg.data else 0
-            command = f'P{value}'
-            self.ser_motor1.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent motion planner command to motor1: {command}")
-        else:
-            self.get_logger().warning("Cannot send motion planner command: Motor1 is not connected")
-
-    def motor2_motion_planner_callback(self, msg):
-        if self.ser_motor2 is not None:
-            value = 1 if msg.data else 0
-            command = f'P{value}'
-            self.ser_motor2.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent motion planner command to motor2: {command}")
-        else:
-            self.get_logger().warning("Cannot send motion planner command: Motor2 is not connected")
-
-    def motor3_motion_planner_callback(self, msg):
-        if self.ser_motor3 is not None:
-            value = 1 if msg.data else 0
-            command = f'P{value}'
-            self.ser_motor3.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent motion planner command to motor3: {command}")
-        else:
-            self.get_logger().warning("Cannot send motion planner command: Motor3 is not connected")
-
-    def motor1_ease_inout_callback(self, msg):
-        if self.ser_motor1 is not None:
-            # Send both acceleration and deceleration commands
-            command_a = f'A{msg.data}'
-            command_d = f'D{msg.data}'
-            self.ser_motor1.write((command_a + '\n').encode('utf-8'))
-            self.ser_motor1.write((command_d + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent ease in/out to motor1: {command_a}, {command_d}")
-        else:
-            self.get_logger().warning("Cannot send ease in/out: Motor1 is not connected")
-
-    def motor2_ease_inout_callback(self, msg):
-        if self.ser_motor2 is not None:
-            command_a = f'A{msg.data}'
-            command_d = f'D{msg.data}'
-            self.ser_motor2.write((command_a + '\n').encode('utf-8'))
-            self.ser_motor2.write((command_d + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent ease in/out to motor2: {command_a}, {command_d}")
-        else:
-            self.get_logger().warning("Cannot send ease in/out: Motor2 is not connected")
-
-    def motor3_ease_inout_callback(self, msg):
-        if self.ser_motor3 is not None:
-            command_a = f'A{msg.data}'
-            command_d = f'D{msg.data}'
-            self.ser_motor3.write((command_a + '\n').encode('utf-8'))
-            self.ser_motor3.write((command_d + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent ease in/out to motor3: {command_a}, {command_d}")
-        else:
-            self.get_logger().warning("Cannot send ease in/out: Motor3 is not connected")
-
-    def motor1_reset_callback(self, request, response):
-        if self.ser_motor1 is not None:
+            self.get_logger().warning(f"Cannot send command '{command}': Pico not connected")
+    
+    def target_callback(self, msg, motor_id):
+        """Set target position/velocity - Command: [motor_id]T[value]"""
+        command = f'{motor_id}T{msg.data}'
+        self.get_logger().info(f"Motor {motor_id} target: {msg.data}")
+        self.send_command(command)
+    
+    def velocity_limit_callback(self, msg, motor_id):
+        """Set velocity limit - Command: [motor_id]V[value]"""
+        command = f'{motor_id}V{msg.data}'
+        self.get_logger().info(f"Motor {motor_id} velocity limit: {msg.data}")
+        self.send_command(command)
+    
+    def voltage_limit_callback(self, msg, motor_id):
+        """Set voltage limit - Command: [motor_id]S[value]"""
+        command = f'{motor_id}S{msg.data}'
+        self.get_logger().info(f"Motor {motor_id} voltage limit: {msg.data}")
+        self.send_command(command)
+    
+    def acceleration_callback(self, msg, motor_id):
+        """Set acceleration - Command: [motor_id]A[value]"""
+        command = f'{motor_id}A{msg.data}'
+        self.get_logger().info(f"Motor {motor_id} acceleration: {msg.data}")
+        self.send_command(command)
+    
+    def deceleration_callback(self, msg, motor_id):
+        """Set deceleration - Command: [motor_id]D[value]"""
+        command = f'{motor_id}D{msg.data}'
+        self.get_logger().info(f"Motor {motor_id} deceleration: {msg.data}")
+        self.send_command(command)
+    
+    def mode_callback(self, msg, motor_id):
+        """Set control mode - Command: [motor_id]MC[mode]"""
+        command = f'{motor_id}MC{msg.data}'
+        self.get_logger().info(f"Motor {motor_id} mode: {msg.data}")
+        self.send_command(command)
+    
+    def ease_inout_callback(self, msg, motor_id):
+        """Set ease in/out (both accel and decel)"""
+        command_a = f'{motor_id}A{msg.data}'
+        command_d = f'{motor_id}D{msg.data}'
+        self.get_logger().info(f"Motor {motor_id} ease in/out: {msg.data}")
+        self.send_command(command_a)
+        self.send_command(command_d)
+    
+    def enable_callback(self, msg, motor_id):
+        """Enable/disable motor - Command: [motor_id]E[0/1]"""
+        value = 1 if msg.data else 0
+        command = f'{motor_id}E{value}'
+        self.get_logger().info(f"Motor {motor_id} enable: {value}")
+        self.send_command(command)
+    
+    def reset_callback(self, request, response, motor_id):
+        """Reset motor - Command: [motor_id]R"""
+        command = f'{motor_id}R'
+        if self.ser_pico is not None:
             try:
-                command = 'R'
-                self.ser_motor1.write((command + '\n').encode('utf-8'))
-                self.get_logger().info("Sent reset command to motor1")
+                self.send_command(command)
+                self.get_logger().info(f"Sent reset command to motor {motor_id}")
                 response.success = True
-                response.message = "Reset command sent successfully"
+                response.message = f"Reset command sent to motor {motor_id}"
             except Exception as e:
                 response.success = False
-                response.message = f"Failed to send reset command: {str(e)}"
+                response.message = f"Failed to send reset: {str(e)}"
         else:
             response.success = False
-            response.message = "Cannot send reset: Motor1 is not connected"
+            response.message = "Cannot send reset: Pico not connected"
         return response
-
-    def motor2_reset_callback(self, request, response):
-        if self.ser_motor2 is not None:
+    
+    def recalibrate_callback(self, request, response):
+        """Recalibrate all motors - Command: K"""
+        command = 'K'
+        if self.ser_pico is not None:
             try:
-                command = 'R'
-                self.ser_motor2.write((command + '\n').encode('utf-8'))
-                self.get_logger().info("Sent reset command to motor2")
+                self.send_command(command)
+                self.get_logger().info("Sent recalibrate command to all motors")
                 response.success = True
-                response.message = "Reset command sent successfully"
+                response.message = "Recalibration command sent"
             except Exception as e:
                 response.success = False
-                response.message = f"Failed to send reset command: {str(e)}"
+                response.message = f"Failed to send recalibration: {str(e)}"
         else:
             response.success = False
-            response.message = "Cannot send reset: Motor2 is not connected"
+            response.message = "Cannot send recalibration: Pico not connected"
         return response
-
-    def motor3_reset_callback(self, request, response):
-        if self.ser_motor3 is not None:
-            try:
-                command = 'R'
-                self.ser_motor3.write((command + '\n').encode('utf-8'))
-                self.get_logger().info("Sent reset command to motor3")
-                response.success = True
-                response.message = "Reset command sent successfully"
-            except Exception as e:
-                response.success = False
-                response.message = f"Failed to send reset command: {str(e)}"
-        else:
-            response.success = False
-            response.message = "Cannot send reset: Motor3 is not connected"
-        return response
-
-    def motor1_monitoring_callback(self, msg):
-        if self.ser_motor1 is not None:
-            value = 1 if msg.data else 0
-            command = f'N1-{value}'
-            self.ser_motor1.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent monitoring command to motor1: {command}")
-        else:
-            self.get_logger().warning("Cannot send monitoring command: Motor1 is not connected")
-
-    def motor2_monitoring_callback(self, msg):
-        if self.ser_motor2 is not None:
-            value = 1 if msg.data else 0
-            command = f'N1-{value}'
-            self.ser_motor2.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent monitoring command to motor2: {command}")
-        else:
-            self.get_logger().warning("Cannot send monitoring command: Motor2 is not connected")
-
-    def motor3_monitoring_callback(self, msg):
-        if self.ser_motor3 is not None:
-            value = 1 if msg.data else 0
-            command = f'N1-{value}'
-            self.ser_motor3.write((command + '\n').encode('utf-8'))
-            self.get_logger().info(f"Sent monitoring command to motor3: {command}")
-        else:
-            self.get_logger().warning("Cannot send monitoring command: Motor3 is not connected")
 
     def destroy_node(self):
         global stop_thread
         stop_thread = True
-        if hasattr(self, 'read_thread_motor1'):
-            self.read_thread_motor1.join()
-        if hasattr(self, 'read_thread_motor2'):
-            self.read_thread_motor2.join()
-        if hasattr(self, 'read_thread_motor3'):
-            self.read_thread_motor3.join()
-        if hasattr(self, 'ser_motor1') and self.ser_motor1 is not None:
-            self.ser_motor1.close()
-        if hasattr(self, 'ser_motor2') and self.ser_motor2 is not None:
-            self.ser_motor2.close()
-        if hasattr(self, 'ser_motor3') and self.ser_motor3 is not None:
-            self.ser_motor3.close()
-        self.get_logger().info("Serial ports closed.")
+        if hasattr(self, 'read_thread'):
+            self.read_thread.join()
+        if hasattr(self, 'ser_pico') and self.ser_pico is not None:
+            self.ser_pico.close()
+        self.get_logger().info("Serial port closed.")
         super().destroy_node()
 
 def main(args=None):

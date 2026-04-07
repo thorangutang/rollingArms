@@ -16,8 +16,8 @@ class OmniDriveNode(Node):
         # These values assume CCW is positive for each motor when viewed from the hub side
         self.motor_directions = [
             -1,  # Motor 1: Compensate for 60° outward hub
-            -1,  # Motor 2: Compensate for 180° outward hub
-            -1   # Motor 3: Compensate for 300° outward hub
+            +1,  # Motor 2: Compensate for 180° outward hub
+            +1   # Motor 3: Compensate for 300° outward hub
         ]
         
         self.get_logger().info(f'Initialized with wheel_radius: {self.wheel_radius}, robot_radius: {self.robot_radius}')
@@ -89,12 +89,6 @@ class OmniDriveNode(Node):
         Args:
             msg (Twist): Contains linear (x, y) and angular (z) velocities
         """
-        # Log received command
-        self.get_logger().info(
-            f'Received cmd_vel - linear: ({msg.linear.x}, {msg.linear.y}, {msg.linear.z}), '
-            f'angular: ({msg.angular.x}, {msg.angular.y}, {msg.angular.z})'
-        )
-        
         # Extract velocities from Twist message
         vx = float(msg.linear.x)
         vy = float(msg.linear.y)

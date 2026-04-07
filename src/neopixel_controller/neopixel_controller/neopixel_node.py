@@ -2,6 +2,7 @@
 
 import time
 import board
+import busio
 import neopixel_spi as neopixel
 import rclpy
 from rclpy.node import Node
@@ -16,8 +17,8 @@ class NeoPixelController(Node):
         self.PIXEL_ORDER = neopixel.RGBW  # Specify RGBW pixel order
         self.DELAY = 0.1  # Delay between color updates
 
-        # Initialize SPI interface for Raspberry Pi 5
-        self.spi = board.SPI()  # For /dev/spidev10.0
+        # Initialize SPI interface using /dev/spidev0.0 (SPI0, GPIO 10/11)
+        self.spi = busio.SPI(board.SCLK, MOSI=board.MOSI)
 
         # Create NeoPixel object
         self.pixels = neopixel.NeoPixel_SPI(self.spi, self.NUM_PIXELS, pixel_order=self.PIXEL_ORDER, auto_write=False)

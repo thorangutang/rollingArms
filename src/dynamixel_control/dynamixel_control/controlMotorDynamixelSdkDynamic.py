@@ -6,6 +6,8 @@ from rclpy.node import Node
 from std_msgs.msg import Int32
 from rclpy.timer import Timer
 from rcl_interfaces.msg import ParameterDescriptor
+from rclpy.parameter import Parameter
+# No service import needed
 import serial.tools.list_ports  # Add this import
 
 
@@ -21,9 +23,9 @@ TORQUE_ENABLE = 1  # Value for enabling the torque
 TORQUE_DISABLE = 0  # Value for disabling the torque
 DXL_MOVING_STATUS_THRESHOLD = 20  # Dynamixel moving status threshold
 
-# Set initial speed and acceleration
-INITIAL_DXL_SPEED = 900  # Initial speed value
-INITIAL_DXL_ACCELERATION = 900  # Initial acceleration value
+# Set initial speed and acceleration for XL430
+INITIAL_DXL_SPEED = 500  # Initial speed value (range: 0-1023)
+INITIAL_DXL_ACCELERATION = 100  # Initial acceleration value (range: 0-32767)
 
 # Control table addresses
 ADDR_TORQUE_ENABLE = 64
@@ -39,11 +41,11 @@ ADDR_GOAL_CURRENT = 102  # Replace with the actual address from your Dynamixel's
 
 ADDR_HARDWARE_ERROR_STATUS = 70  # Address for Hardware Error Status
 
-# Define limits
+# Define limits for XL430 series
 MIN_PWM_LIMIT = 0
-MAX_PWM_LIMIT = 885  # Updated to match Dynamixel Wizard value
+MAX_PWM_LIMIT = 885  # XL430 PWM limit (0-885)
 MIN_CURRENT_LIMIT = 0
-MAX_CURRENT_LIMIT = 2047  # Adjust this based on your Dynamixel model's specifications
+MAX_CURRENT_LIMIT = 1023  # Note: XL430 uses PWM control, not current control
 
 
 MAX_REPORTING_RATE = 100  # Maximum allowed reporting rate in Hz
@@ -55,16 +57,13 @@ MAX_P_GAIN = 16383  # Adjust this based on your Dynamixel model's specificatio
 MIN_REPORTING_PERIOD = 10  # Minimum period of 10ms (maximum rate of 100Hz)
 DEFAULT_REPORTING_PERIOD = 2000  # Default to 250ms (4Hz)
 
-# Add default serial number constant
-DEFAULT_DYNAMIXEL_SERIAL = '57DF2C5450304A46462E3120FF0B2A13'
-
-def find_serial_device(serial_number):
-    """Find the port name for a device with the given serial number."""
-    if not serial_number:  # Skip if serial number is empty
-        return None
+def find_robotis_device():
+    """Find the port of the first connected ROBOTIS OpenRB-150 device."""
     ports = serial.tools.list_ports.comports()
     for port in ports:
-        if port.serial_number == serial_number:
+        if port.manufacturer and 'ROBOTIS' in port.manufacturer:
+            return port.device
+        if port.description and 'OpenRB' in port.description:
             return port.device
     return None
 
@@ -72,11 +71,12 @@ class MotorControlNode(Node):
     def __init__(self):
         super().__init__('motor_control_node')
         
-        # Declare parameter for serial number
-        self.declare_parameter('dynamixel_serial', DEFAULT_DYNAMIXEL_SERIAL)
-        
-        # Get serial number from parameter
-        dynamixel_serial = self.get_parameter('dynamixel_serial').value
+        self.declare_parameter('reboot_motor', 0,
+            ParameterDescriptor(
+                description='Set to motor ID to reboot that motor. Will auto-reset to 0.',
+                additional_constraints='Valid values: 0 (no reboot) or motor ID (1-8)'
+            )
+        )
         
         # List all available ports for debugging
         ports = serial.tools.list_ports.comports()
@@ -85,11 +85,10 @@ class MotorControlNode(Node):
                                 f"Serial: {port.serial_number}, "
                                 f"Manufacturer: {port.manufacturer}")
 
-        # Find the correct port using serial number
-        self.DEVICENAME = find_serial_device(dynamixel_serial)
+        self.DEVICENAME = find_robotis_device()
         if not self.DEVICENAME:
-            self.get_logger().error(f"Could not find device with serial {dynamixel_serial}")
-            raise RuntimeError(f"Could not find device with serial {dynamixel_serial}")
+            self.get_logger().error("Could not find a ROBOTIS OpenRB-150 device")
+            raise RuntimeError("Could not find a ROBOTIS OpenRB-150 device")
             
         self.get_logger().info(f"Using port {self.DEVICENAME} for Dynamixel controller")
         
@@ -188,6 +187,9 @@ class MotorControlNode(Node):
             self.motor_command_queues = {motor['id']: [] for motor in self.motors}
 
             # Modify the subscriptions section to use a single callback for each motor
+            # Add parameter callback for reboot
+            self.add_on_set_parameters_callback(self.parameter_callback)
+
             for motor in self.motors:
                 motor_id = motor['id']
                 # Create a single callback for each motor that handles all parameters
@@ -477,6 +479,8 @@ class MotorControlNode(Node):
 
     def reboot_motor(self, motor_id):
         """Reboot a Dynamixel motor"""
+        import time
+        
         # First disable torque as it's required before rebooting
         self.disable_torque(motor_id)
         
@@ -485,31 +489,97 @@ class MotorControlNode(Node):
         
         if dxl_comm_result != COMM_SUCCESS:
             self.get_logger().error(f'Failed to reboot motor {motor_id}: {self.packetHandler.getTxRxResult(dxl_comm_result)}')
+            return
         elif dxl_error != 0:
             self.get_logger().error(f'Error code for motor {motor_id}: {self.packetHandler.getRxPacketError(dxl_error)}')
-        else:
-            self.get_logger().info(f'Successfully rebooted motor {motor_id}')
+            return
             
-        # Re-enable torque after reboot
-        self.enable_torque(motor_id)
+        self.get_logger().info(f'Successfully rebooted motor {motor_id}')
+        
+        # Wait for motor to complete reboot
+        self.get_logger().info(f'Waiting for motor {motor_id} to complete reboot...')
+        time.sleep(2.0)  # Give motor time to complete reboot
+        
+        # Re-initialize motor
+        try:
+            # Disable torque first (in case it's enabled)
+            self.disable_torque(motor_id)
+            
+            # Set operating parameters
+            self.set_goal_pwm(motor_id, MAX_PWM_LIMIT)
+            self.set_position_p_gain(motor_id, 800)  # Default P gain
+            self.initialize_and_set_speed(motor_id, INITIAL_DXL_SPEED)
+            self.initialize_and_set_acceleration(motor_id, INITIAL_DXL_ACCELERATION)
+            
+            # Enable torque last
+            self.enable_torque(motor_id)
+            self.get_logger().info(f'Motor {motor_id} reinitialized successfully')
+        except Exception as e:
+            self.get_logger().error(f'Failed to reinitialize motor {motor_id}: {str(e)}')
+
+    def parameter_callback(self, params):
+        """Handle parameter changes"""
+        for param in params:
+            if param.name == 'reboot_motor':
+                if param.type_ == param.Type.INTEGER:
+                    motor_id = param.value
+                    if motor_id == 0:
+                        # Ignore reset to 0
+                        return SetParametersResult(successful=True)
+                        
+                    valid_ids = [motor['id'] for motor in self.motors]
+                    if motor_id not in valid_ids:
+                        return SetParametersResult(successful=False, 
+                            reason=f'Invalid motor ID: {motor_id}. Valid IDs are: {valid_ids}')
+                    
+                    try:
+                        self.get_logger().info(f'Rebooting motor {motor_id}...')
+                        self.reboot_motor(motor_id)
+                        self.get_logger().info(f'Successfully rebooted motor {motor_id}')
+                        
+                        # Auto-reset parameter to 0
+                        self.set_parameters([Parameter('reboot_motor', Parameter.Type.INTEGER, 0)])
+                        return SetParametersResult(successful=True)
+                    except Exception as e:
+                        msg = f'Failed to reboot motor {motor_id}: {str(e)}'
+                        self.get_logger().error(msg)
+                        return SetParametersResult(successful=False, reason=msg)
+                else:
+                    return SetParametersResult(successful=False, reason='reboot_motor must be an integer')
+            
+        return SetParametersResult(successful=True)
 
     def __del__(self):
         # Disable Dynamixel torque and close port properly on shutdown
-        for motor in self.motors:
-            self.disable_torque(motor['id'])
-        self.portHandler.closePort()
-        self.get_logger().info('Closed port')
+        try:
+            if hasattr(self, 'motors'):
+                for motor in self.motors:
+                    self.disable_torque(motor['id'])
+            if hasattr(self, 'portHandler'):
+                self.portHandler.closePort()
+                self.get_logger().info('Closed port')
+        except Exception as e:
+            pass  # Suppress errors during shutdown
 
 def main(args=None):
     rclpy.init(args=args)
-    node = MotorControlNode()
     try:
+        print("Creating node...")
+        node = MotorControlNode()
+        print("Node created, starting spin...")
         rclpy.spin(node)
     except KeyboardInterrupt:
+        print("Keyboard interrupt received")
         pass
+    except Exception as e:
+        print(f"Error occurred: {str(e)}")
+        raise
     finally:
-        del node
+        print("Cleaning up...")
+        if 'node' in locals():
+            del node
         rclpy.shutdown()
+        print("Shutdown complete")
 
 if __name__ == '__main__':
     main()
