@@ -57,16 +57,13 @@ MAX_P_GAIN = 16383  # Adjust this based on your Dynamixel model's specificatio
 MIN_REPORTING_PERIOD = 10  # Minimum period of 10ms (maximum rate of 100Hz)
 DEFAULT_REPORTING_PERIOD = 2000  # Default to 250ms (4Hz)
 
-# Add default serial number constant
-DEFAULT_DYNAMIXEL_SERIAL = '57DF2C5450304A46462E3120FF0B2A13'
-
-def find_serial_device(serial_number):
-    """Find the port name for a device with the given serial number."""
-    if not serial_number:  # Skip if serial number is empty
-        return None
+def find_robotis_device():
+    """Find the port of the first connected ROBOTIS OpenRB-150 device."""
     ports = serial.tools.list_ports.comports()
     for port in ports:
-        if port.serial_number == serial_number:
+        if port.manufacturer and 'ROBOTIS' in port.manufacturer:
+            return port.device
+        if port.description and 'OpenRB' in port.description:
             return port.device
     return None
 
@@ -74,17 +71,12 @@ class MotorControlNode(Node):
     def __init__(self):
         super().__init__('motor_control_node')
         
-        # Declare parameters
-        self.declare_parameter('dynamixel_serial', DEFAULT_DYNAMIXEL_SERIAL)
         self.declare_parameter('reboot_motor', 0,
             ParameterDescriptor(
                 description='Set to motor ID to reboot that motor. Will auto-reset to 0.',
                 additional_constraints='Valid values: 0 (no reboot) or motor ID (1-8)'
             )
         )
-        
-        # Get serial number from parameter
-        dynamixel_serial = self.get_parameter('dynamixel_serial').value
         
         # List all available ports for debugging
         ports = serial.tools.list_ports.comports()
@@ -93,11 +85,10 @@ class MotorControlNode(Node):
                                 f"Serial: {port.serial_number}, "
                                 f"Manufacturer: {port.manufacturer}")
 
-        # Find the correct port using serial number
-        self.DEVICENAME = find_serial_device(dynamixel_serial)
+        self.DEVICENAME = find_robotis_device()
         if not self.DEVICENAME:
-            self.get_logger().error(f"Could not find device with serial {dynamixel_serial}")
-            raise RuntimeError(f"Could not find device with serial {dynamixel_serial}")
+            self.get_logger().error("Could not find a ROBOTIS OpenRB-150 device")
+            raise RuntimeError("Could not find a ROBOTIS OpenRB-150 device")
             
         self.get_logger().info(f"Using port {self.DEVICENAME} for Dynamixel controller")
         

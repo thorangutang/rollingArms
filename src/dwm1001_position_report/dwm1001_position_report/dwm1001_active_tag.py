@@ -33,7 +33,7 @@ class DWM1001PositionNode(Node):
         super().__init__('dwm1001_position_node')
         
         # Declare and get the serial_number parameter with a default value
-        self.declare_parameter('serial_number', '000760202391')
+        self.declare_parameter('serial_number', '000760217785')
         serial_number = self.get_parameter('serial_number').get_parameter_value().string_value
         
         try:
